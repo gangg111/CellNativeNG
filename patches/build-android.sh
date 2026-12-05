@@ -31,8 +31,10 @@ TC=(-DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
 
 # 3. Android patch (fiber context switch on ELF arm64, bionic thread affinity)
 ( cd ps3recomp
-  if git apply --check "$PATCH" 2>/dev/null; then git apply "$PATCH"; echo "patch applied"
-  else echo "patch already applied or upstream changed; check 'git status'"; fi )
+  for p in "$PATCH" "$(dirname "$PATCH")"/0002-*.patch; do
+    if git apply --check "$p" 2>/dev/null; then git apply "$p"; echo "applied $(basename "$p")"
+    else echo "$(basename "$p") already applied or upstream changed; check 'git status'"; fi
+  done )
 
 # 4. SDL2 for Android (cellPad / cellAudio backends)
 cmake -S SDL2 -B sdl-build -G Ninja "${TC[@]}" -DCMAKE_BUILD_TYPE=Release \

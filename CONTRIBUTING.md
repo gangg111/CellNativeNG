@@ -9,7 +9,7 @@ Thanks for helping. [docs/HELP-WANTED.md](docs/HELP-WANTED.md) lists what needs 
   CellNative version, what you saw, and the log from the phone app (game page > Share log). If the
   converter failed, attach its log instead.
 - **Code:** keep changes focused, and explain what a change fixes and how you tested it. Changes to the
-  ps3recomp runtime go into `patches/0001-*.patch` (regenerate it with `git diff <pinned commit>..HEAD` in a
-  ps3recomp checkout); if they are not Android-specific, consider sending them upstream to ps3recomp too.
+  ps3recomp runtime go into `patches/0*.patch`, applied in order on the pinned commit (`0001` is
+  `git diff <pinned commit>..HEAD` from a ps3recomp checkout, later fixes are their own numbered patch); if they are not Android-specific, consider sending them upstream to ps3recomp too.
 - **Tests:** phone app changes should keep `tests/android` passing; runtime changes should keep the
   ps3recomp test scripts in `tools/test_*.py` passing.

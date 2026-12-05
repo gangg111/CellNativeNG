@@ -1,0 +1,153 @@
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 1602cc7..4100c1d 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -518,7 +518,14 @@ class SPULifter:
+         self.functions: list[LiftedFunction] = []
+         self.call_targets: set[int] = set()
+         self.branch_targets: set[int] = set()
++        # target -> starts of the functions holding a direct branch/call to it,
++        # so the pipeline can tell targets reached from code from those reached
++        # only from data decoded as code.
++        self.target_sources: dict[int, set[int]] = {}
+         self.unsupported: dict[str, int] = {}
++        # Where each unsupported word is: lets the program pipeline tell data
++        # inside .text (never branched to) from code the lifter cannot translate.
++        self.unsupported_at: list[tuple[int, str]] = []
+         self.trace = trace
+         # Symbol prefix for all emitted spu_func_* / spu_recomp_register symbols.
+         # Lets multiple lifted SPU images link into one binary without collisions
+@@ -990,6 +997,7 @@ class SPULifter:
+                 return f"{link} {self._uncond_branch(addr + 4, func)}"
+             if tgt is not None:
+                 self.call_targets.add(tgt)
++                self.target_sources.setdefault(tgt, set()).add(func.start_addr)
+                 # Nested host call bracketed by host_depth (so the callee's
+                 # `bi $r0` returns via host return) + SPU_DRAIN (drains the
+                 # callee's own tail-chains so they don't grow the caller frame)
+@@ -1014,6 +1022,7 @@ class SPULifter:
+             if func.start_addr <= tgt < func.end_addr:
+                 return f"if ({cond}) goto loc_{tgt:08X};"
+             self.branch_targets.add(tgt)
++            self.target_sources.setdefault(tgt, set()).add(func.start_addr)
+             # Cross-function conditional branch = conditional tail: a direct
+             # tail call when the drain has nothing to do on this step, else
+             # the trampoline and unwind (SPU_DIRECT, spu_context.h).
+@@ -1107,6 +1116,7 @@ class SPULifter:
+ 
+         # ---- fallthrough: unsupported ----
+         self.unsupported[mn] = self.unsupported.get(mn, 0) + 1
++        self.unsupported_at.append((insn.addr, mn))
+         return (f'/* TODO spu: {mn} {insn.operands} */ '
+                 f'spu_unsupported(0x{insn.addr:X}, "{mn}");')
+ 
+@@ -1129,6 +1139,7 @@ class SPULifter:
+         if func.start_addr <= tgt < func.end_addr:
+             return f"goto loc_{tgt:08X};"
+         self.branch_targets.add(tgt)
++        self.target_sources.setdefault(tgt, set()).add(func.start_addr)
+         # Cross-function unconditional tail: a direct tail call when the
+         # drain has nothing to do on this step, else hand the target to the
+         # trampoline and unwind so the enclosing SPU_DRAIN re-enters (no
+@@ -1439,8 +1450,11 @@ def main() -> None:
+         with open(args.report, "w", encoding="utf-8") as report:
+             json.dump({"functions": [[f.start_addr, f.end_addr] for f in lifter.functions],
+                        "unsupported": lifter.unsupported,
++                       "unsupported_at": [[a, mn] for a, mn in lifter.unsupported_at],
+                        "call_targets": sorted(lifter.call_targets),
+-                       "branch_targets": sorted(lifter.branch_targets)}, report, indent=2)
++                       "branch_targets": sorted(lifter.branch_targets),
++                       "target_sources": {str(t): sorted(s) for t, s in
++                                          sorted(lifter.target_sources.items())}}, report, indent=2)
+ 
+     print(f"Wrote {hp}")
+     print(f"Wrote {sp}")
+diff --git a/tools/spu_program_pipeline.py b/tools/spu_program_pipeline.py
+index 59cf0ed..7099c27 100644
+--- a/tools/spu_program_pipeline.py
++++ b/tools/spu_program_pipeline.py
+@@ -231,21 +231,46 @@ def build_programs(args, registry_writer):
+                     raise ValueError('lifter failed; see ' + name + '/lift.log')
+                 diagnostics = json.loads((outdir / 'lift.json').read_text())
+                 program['diagnostics'] = diagnostics
+-                if diagnostics['unsupported']:
+-                    raise ValueError('unsupported instructions emitted by lifter')
+                 starts = {s for s, _ in diagnostics['functions']}
++                # Data inside .text: an image without section headers whose one R+X
++                # segment also holds rodata (inFamous 2's Edge zlib job: its error
++                # strings at LS 0xB290-0xC230) is cut into "functions" that are text,
++                # which decode as `.word`. Such words are tolerated only in functions
++                # that are not the entry and that no direct call or branch from real
++                # code reaches; branches decoded out of that text are not followed.
++                # If one still runs, spu_unsupported says so in the log. Anything
++                # else, and any other mnemonic, still makes the image unsupported.
++                functions = diagnostics['functions']
++                targets = set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])
++                sources = {int(t): set(v) for t, v in diagnostics.get('target_sources', {}).items()}
++                data_funcs = set()
++                data_words = 0
++                for address, mnemonic in diagnostics.get('unsupported_at', []):
++                    owner = next((s for s, e in functions if s <= address < e), None)
++                    if mnemonic != '.word' or owner is None or owner == info['entry']:
++                        raise ValueError('unsupported instructions emitted by lifter')
++                    data_funcs.add(owner)
++                    data_words += 1
++                if sum(diagnostics['unsupported'].values()) != data_words:
++                    raise ValueError('unsupported instructions emitted by lifter')
++                code_targets = {t for t in targets if t not in sources or sources[t] - data_funcs}
++                if any(s <= t < e for t in code_targets for s, e in functions if s in data_funcs):
++                    raise ValueError('code branches into data decoded as code')
++                program['data_words'] = data_words
+                 if info['entry'] not in starts:
+                     raise ValueError('lifter did not generate the ELF entry')
+                 if any(not any(a <= s < e <= b for a, b in ranges) for s, e in diagnostics['functions']):
+                     raise ValueError('generated function extends beyond executable ranges')
+-                if (set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])) - starts:
++                if code_targets - starts:
+                     raise ValueError('direct branch/call targets lack generated function entries')
+                 for filename in ['spu_recomp.c', 'spu_recomp.h']:
+                     if not (outdir / filename).is_file():
+                         raise ValueError('lifter output missing ' + filename)
+                     debase_includes(str(outdir / filename))
+                 expected = f"{prefix}spu_func_{info['entry']:08X}("
+-                if '/* TODO spu:' in (outdir / 'spu_recomp.c').read_text():
++                todo = [line for line in (outdir / 'spu_recomp.c').read_text().splitlines()
++                        if '/* TODO spu:' in line]
++                if len(todo) != data_words or any('/* TODO spu: .word ' not in line for line in todo):
+                     raise ValueError('unresolved instruction or branch emitted by lifter')
+                 if expected not in (outdir / 'spu_recomp.h').read_text():
+                     raise ValueError('generated header is missing entry symbol')
+diff --git a/tools/test_spu_program_pipeline.py b/tools/test_spu_program_pipeline.py
+index 1d19231..bd56ebf 100644
+--- a/tools/test_spu_program_pipeline.py
++++ b/tools/test_spu_program_pipeline.py
+@@ -137,6 +137,29 @@ class Pipeline(unittest.TestCase):
+                 self.assertFalse((self.output / 'spu_workloads.c').exists())
+                 self.assertFalse((self.output / 'sources.cmake').exists())
+ 
++    def test_data_in_text_is_tolerated_only_where_code_never_reaches(self):
++        # One R+X segment that also holds data (inFamous 2's Edge zlib job): a
++        # `brsl` decoded out of the data seeds a "function" whose words do not
++        # decode. Nothing lifted calls it, so it is data; a call from the entry
++        # into the same words makes the program unsupported again.
++        il, bi, word = 0x40800003 | (7 << 7), 0x35000000, 0x01000000
++        def brsl(at, to):
++            return 0x33000000 | ((((to - at) >> 2) & 0xFFFF) << 7)
++        def image(code):
++            blob = bytearray(elf()[:0x100] + code)
++            struct.pack_into('>IIIIIIII', blob, 52, 1, 0x100, 0x100, 0, len(code), len(code), 5, 16)
++            return bytes(blob)
++        for name, code, status in [
++                ('unreached', struct.pack('>7I', il, bi, word, brsl(0x10C, 0x114), bi, word, bi), 'registered'),
++                ('called', struct.pack('>7I', brsl(0x100, 0x114), bi, word, word, bi, word, bi), 'unsupported')]:
++            with self.subTest(name):
++                result = self.run_pipeline(('input.bin', image(code)))
++                program = self.manifest()['programs'][0]
++                self.assertEqual(program['status'], status, program.get('reason'))
++                self.assertEqual(result.returncode, 0 if status == 'registered' else 1)
++                if status == 'registered':
++                    self.assertEqual(program['data_words'], 1)
++
+     def test_partial_is_explicit_and_rodata_is_not_lifted(self):
+         result = self.run_pipeline(('input.bin', elf(rodata=True) + elf(unsupported=True)), partial=True)
+         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

@@ -59,7 +59,7 @@ Lossless Scaling frame generation through lsfg-vk (with your own copy of Lossles
 The converter is Python (`cellnative.py`, with a Tk window in `cellnative_gui.py`). It expects two things
 the repo does not carry:
 
-- **`bundle/`**: ps3recomp (pinned commit + `patches/0001-*.patch`), SDL 2, glslang and the Vulkan headers,
+- **`bundle/`**: ps3recomp (pinned commit + `patches/0*.patch`), SDL 2, glslang and the Vulkan headers,
   built for Android. `tools/make_bundle.sh` builds it from source (needs an Android NDK r28c). This
   script follows the steps used to build the working bundle, but has not yet been run from scratch;
   please report problems.

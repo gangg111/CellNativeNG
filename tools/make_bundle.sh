@@ -39,7 +39,7 @@ fetch() {   # fetch <dir> <url> <commit-or-tag>
 echo "== ps3recomp $PS3RECOMP_COMMIT + CellNative patch"
 fetch ps3recomp https://github.com/sp00nznet/ps3recomp.git "$PS3RECOMP_COMMIT"
 git -C ps3recomp clean -qfdx
-git -C ps3recomp apply "$REPO/patches/0001-Android-ELF-arm64-aarch64-host-fiber-switch-on-ELF-b.patch"
+for p in "$REPO"/patches/0*.patch; do git -C ps3recomp apply "$p"; done
 rm -rf "$OUT/ps3recomp"
 mkdir -p "$OUT/ps3recomp"
 git -C ps3recomp ls-files -co --exclude-standard | grep -v '^scratch/' \

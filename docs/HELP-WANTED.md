@@ -14,8 +14,8 @@ with the log. A report of a crash at boot is as useful as a success. `docs/sendi
 
 ## Open problems
 
-Runtime changes live in `patches/0001-*.patch`, a diff against a pinned ps3recomp commit: check out
-ps3recomp at the commit named in `tools/make_bundle.sh`, apply the patch, and work there.
+Runtime changes live in `patches/0*.patch`, diffs against a pinned ps3recomp commit: check out
+ps3recomp at the commit named in `tools/make_bundle.sh`, apply the patches in order, and work there.
 
 ### 1. Render targets in 16-bit two-channel formats (graphics)
 
