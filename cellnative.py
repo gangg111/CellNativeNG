@@ -685,6 +685,8 @@ def inspect_game(path, elf=None, disc_key=None):
     disc_key = (disc_key or "").strip().replace(" ", "") or None
     if os.path.isfile(path) and path.lower().endswith(".iso"):
         return _inspect_iso(path, elf, disc_key)
+    if os.path.isfile(path) and path.lower().endswith(".pkg"):
+        return _inspect_pkg(path, elf)
     game = find_game_dir(path)
     sfo = read_sfo(os.path.join(game, "PARAM.SFO"))
     usr = os.path.join(game, "USRDIR")
@@ -813,7 +815,144 @@ def extract_from_iso(info, rep):
 
 
 def can_convert(info):
-    return info["elf_status"] in ("elf", "encrypted") and not info.get("needs_key")
+    return info["elf_status"] in ("elf", "encrypted", "pkg") and not info.get("needs_key")
+
+
+def read_pkg_header(path):
+    """The plain part of a PS3 .pkg header (no keys needed): revision, content ID, title ID, size."""
+    with open(path, "rb") as f:
+        head = f.read(0x60)
+    if len(head) < 0x60 or head[:4] != b"\x7fPKG":
+        raise CellNativeError(f"{os.path.basename(path)} is not a PS3 package (.pkg).")
+    revision, pkg_type = struct.unpack_from(">HH", head, 4)
+    item_count, = struct.unpack_from(">I", head, 0x14)
+    data_size, = struct.unpack_from(">Q", head, 0x28)
+    if pkg_type != 1:
+        raise CellNativeError(f"{os.path.basename(path)} is a package for another console (PSP or Vita), "
+                              "not a PS3 game.")
+    content_id = head[0x30:0x54].split(b"\0")[0].decode("ascii", "replace")
+    title_id = content_id[7:16] if len(content_id) >= 16 and content_id[6] == "-" else ""
+    if not re.fullmatch(r"[A-Z]{4}\d{5}", title_id):
+        raise CellNativeError(f"{os.path.basename(path)}: no title ID in the package header "
+                              f"(content ID '{content_id}').")
+    return {"content_id": content_id, "title_id": title_id, "debug": revision == 0,
+            "size": os.path.getsize(path), "items": item_count, "data_size": data_size}
+
+
+def _pkg_stamp_path(title_id):
+    return os.path.join(HOME, "work", "_pkg", title_id + ".json")
+
+
+def _pkg_stamp(path):
+    st = os.stat(path)
+    return {"pkg": os.path.abspath(path), "size": st.st_size, "mtime": int(st.st_mtime)}
+
+
+def pkg_installed_dir(tc, path, hdr=None):
+    """The game folder RPCS3 made from this exact package earlier, or None."""
+    hdr = hdr or read_pkg_header(path)
+    game = os.path.join(tc.rpcs3_dir, "dev_hdd0", "game", hdr["title_id"])
+    try:
+        with open(_pkg_stamp_path(hdr["title_id"])) as f:
+            done = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if done != _pkg_stamp(path) or not os.path.isfile(os.path.join(game, "PARAM.SFO")):
+        return None
+    return game
+
+
+def _inspect_pkg(path, elf):
+    hdr = read_pkg_header(path)
+    tc = Toolchain()
+    done = pkg_installed_dir(tc, path, hdr)
+    if done:
+        info = inspect_game(done, elf)        # unpacked before: show the real title, icon and EBOOT
+        info["pkg_path"] = os.path.abspath(path)
+        info["content_id"] = info["content_id"] or hdr["content_id"]
+        return info
+    return {
+        "game_dir": None, "title": os.path.splitext(os.path.basename(path))[0], "title_id": hdr["title_id"],
+        "version": "01.00", "icon": None, "sprx": [], "elf": elf and os.path.abspath(elf),
+        "elf_status": "pkg", "psn": hdr["title_id"].startswith("NP"), "content_id": hdr["content_id"],
+        "elf_message": (f"PS3 package ({hdr['content_id']}). It is unpacked when you convert: that needs "
+                        f"about {hdr['size'] / 1e9:.1f} GB free in {os.path.join(tc.rpcs3_dir, 'dev_hdd0')}."),
+        "source_kind": "pkg", "source_path": os.path.abspath(path), "source_name": os.path.basename(path),
+        "pkg_path": os.path.abspath(path), "disc_key": None, "needs_key": False, "data_bytes": hdr["size"],
+    }
+
+
+def install_pkg(tc, info, rep, log):
+    """Unpack a PS3 .pkg with the private RPCS3 (rpcs3 --headless --installpkg): RPCS3 holds the
+    package keys, CellNative carries none. Returns the game folder dev_hdd0/game/<TITLE ID>."""
+    path = info["pkg_path"]
+    hdr = read_pkg_header(path)
+    done = pkg_installed_dir(tc, path, hdr)
+    if done:
+        rep.log(f"{os.path.basename(path)} was unpacked before: {done}")
+        return done
+    rpcs3 = tc.rpcs3()
+    if not os.path.exists(rpcs3):
+        raise CellNativeError("Unpacking a .pkg needs RPCS3, which is not installed. Press Install tools "
+                              "(it downloads RPCS3).")
+    rep.stage(f"Unpacking {os.path.basename(path)} ({hdr['size'] / 1e9:.1f} GB)")
+    rep.progress(None, "unpacking the package with RPCS3")
+    hdd = os.path.join(tc.rpcs3_dir, "dev_hdd0")
+    game = os.path.join(hdd, "game", hdr["title_id"])
+    os.makedirs(os.path.join(hdd, "game"), exist_ok=True)
+    stamp = _pkg_stamp_path(hdr["title_id"])
+    if os.path.exists(stamp):
+        os.remove(stamp)
+    # A folder left by another package or an interrupted run would mix with this one.
+    if os.path.isdir(game):
+        shutil.rmtree(game)
+    free = shutil.disk_usage(hdd).free
+    if free < hdr["size"] * 1.05:
+        raise CellNativeError(f"Not enough space to unpack the package: {hdr['size'] / 1e9:.1f} GB needed, "
+                              f"{free / 1e9:.1f} GB free in {hdd}. Set CELLNATIVE_HOME to a folder on a "
+                              "bigger drive and run setup again.")
+    env = dict(os.environ)
+    if not IS_WIN:
+        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    t0 = time.time()
+    try:
+        run([rpcs3, "--headless", "--installpkg", os.path.abspath(path)], rep, cwd=os.path.dirname(rpcs3),
+            env=env, log=log, quiet=True)
+    except CellNativeError as e:
+        if IS_WIN and "exit 3221225781" in str(e):
+            raise CellNativeError("RPCS3 could not start: the Microsoft Visual C++ runtime is missing. "
+                                  "Press Install tools to add it.")
+        if str(e) == "cancelled":
+            shutil.rmtree(game, ignore_errors=True)
+            raise
+        # RPCS3 0.0.44 headless crashes while shutting down after a finished install (0xC0000409 in
+        # ~manual_typemap) and writes no log, while a failed install exits 0. Neither its exit code
+        # nor its log says anything: the unpacked folder is checked against the package header.
+        rep.log(f"RPCS3 exited with an error ({e}); checking what it unpacked")
+    entries = 0
+    for _dirpath, dirs, names in os.walk(game):
+        entries += len(dirs) + len(names)
+    if entries < hdr["items"]:
+        shutil.rmtree(game, ignore_errors=True)
+        raise CellNativeError(f"RPCS3 could not unpack {os.path.basename(path)}: {entries} of its {hdr['items']} "
+                              f"files and folders came out. An update or DLC package does not unpack on its own: choose the "
+                              f"game's own package. Full output: {log}")
+    if not os.path.isfile(os.path.join(game, "PARAM.SFO")):
+        raise CellNativeError(f"{os.path.basename(path)} unpacked, but not into {game}: it is not a game "
+                              "package (DLC or a theme?).")
+    sfo = read_sfo(os.path.join(game, "PARAM.SFO"))
+    eboot = os.path.isfile(os.path.join(game, "USRDIR", "EBOOT.BIN"))
+    if sfo.get("CATEGORY") == "GD" or not eboot:
+        shutil.rmtree(game, ignore_errors=True)
+        raise CellNativeError(f"{os.path.basename(path)} is an update or add-on (category "
+                              f"{sfo.get('CATEGORY', '?')}{', no EBOOT' if not eboot else ''}), not the game "
+                              "itself. Choose the game's own package.")
+    os.makedirs(os.path.dirname(stamp), exist_ok=True)
+    with open(stamp, "w") as f:
+        json.dump(_pkg_stamp(path), f)
+    rep.log(f"Unpacked to {game} ({folder_size(game) / 1e9:.1f} GB, {human_time(time.time() - t0)})")
+    return game
 
 
 def decrypt_game(tc, info, work, rep, log, rap=None):
@@ -850,8 +989,10 @@ def decrypt_game(tc, info, work, rep, log, rap=None):
     if rap:
         exdata = os.path.join(tc.rpcs3_dir, "dev_hdd0", "home", "00000001", "exdata")
         os.makedirs(exdata, exist_ok=True)
-        shutil.copy(rap, os.path.join(exdata, os.path.basename(rap)))
-        rep.log(f"License file: {os.path.basename(rap)}")
+        # RPCS3 looks the license up as <CONTENT_ID>.rap (lowercase extension), whatever the user's copy is called.
+        name = (info["content_id"] + ".rap") if info.get("content_id") else os.path.basename(rap)
+        shutil.copy(rap, os.path.join(exdata, name))
+        rep.log(f"License file: {os.path.basename(rap)}" + (f" (as {name})" if name != os.path.basename(rap) else ""))
     env = dict(os.environ)
     if not IS_WIN:
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"      # no FUSE needed
@@ -1739,6 +1880,7 @@ def convert(game_path, *, elf=None, rap=None, disc_key=None, output_dir=None, jo
     info = inspect_game(game_path, elf, disc_key)
     if not can_convert(info):
         raise CellNativeError(info["elf_message"])
+    title_arg = title
     title = title or info["title"]
     tid = info["title_id"]
     jobs = jobs or default_jobs()
@@ -1756,6 +1898,16 @@ def convert(game_path, *, elf=None, rap=None, disc_key=None, output_dir=None, jo
     stats = {"title": title, "title_id": tid, "jobs": jobs, "ram_gb": round(host_ram_gb()), "cpus": os.cpu_count(),
              "source": info["source_kind"]}
 
+    if info["source_kind"] == "pkg":
+        # From here on the unpacked folder is the source: decrypting and sending work as for any folder.
+        info = dict(inspect_game(install_pkg(tc, info, rep, log), elf), pkg_path=info["pkg_path"])
+        # Some PSN PARAM.SFOs carry no CONTENT_ID; the package header always does (the .rap is named after it).
+        info["content_id"] = info["content_id"] or read_pkg_header(info["pkg_path"])["content_id"]
+        if not can_convert(info):
+            raise CellNativeError(info["elf_message"])
+        stats["source"] = "pkg"
+        title = title_arg or info["title"]
+        stats["title"] = title
     if info["source_kind"] == "iso" and not elf:
         extract_from_iso(info, rep)
     if info["elf_status"] == "encrypted":

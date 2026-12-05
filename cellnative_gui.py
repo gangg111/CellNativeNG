@@ -123,10 +123,10 @@ class App:
         g.pack(fill="x")
         self.icon_lbl = tk.Label(g, bg=PANEL, width=20, height=6, text="no game", fg=DIM)
         self.icon_lbl.grid(row=0, column=0, rowspan=5, sticky="nw", padx=(0, 14))
-        self.title_lbl = ttk.Label(g, text="Choose your game: a folder or a .iso", style="Title.TLabel")
+        self.title_lbl = ttk.Label(g, text="Choose your game: a folder, a .iso or a .pkg", style="Title.TLabel")
         self.title_lbl.grid(row=0, column=1, sticky="w")
-        self.id_lbl = ttk.Label(g, text="A disc image (.iso), the folder that holds PS3_GAME, or the game's own "
-                                        "folder (for example RPCS3's dev_hdd0/game/<ID>).", style="Dim.TLabel",
+        self.id_lbl = ttk.Label(g, text="A disc image (.iso), a PS3 package (.pkg), the folder that holds PS3_GAME, "
+                                        "or the game's own folder (for example RPCS3's dev_hdd0/game/<ID>).", style="Dim.TLabel",
                                 wraplength=430, justify="left")
         self.id_lbl.grid(row=1, column=1, sticky="w")
         self.elf_lbl = tk.Label(g, text="", bg=PANEL, fg=DIM, wraplength=430, justify="left", anchor="w",
@@ -145,7 +145,7 @@ class App:
         btns = ttk.Frame(g, style="Panel.TFrame")
         btns.grid(row=0, column=2, rowspan=5, sticky="ne")
         ttk.Button(btns, text="Choose game folder…", command=self.pick_game).pack(fill="x")
-        ttk.Button(btns, text="Choose .iso…", command=self.pick_iso).pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="Choose .iso or .pkg…", command=self.pick_iso).pack(fill="x", pady=(6, 0))
         self.elf_btn = ttk.Button(btns, text="Use a decrypted EBOOT…", command=self.pick_elf)
         self.elf_btn.pack(fill="x", pady=(6, 0))
         self.rap_btn = ttk.Button(btns, text="Choose license (.rap)…", command=self.pick_rap)
@@ -268,9 +268,10 @@ class App:
             self.load_game(d)
 
     def pick_iso(self):
-        f = filedialog.askopenfilename(title="Choose the game's disc image",
+        f = filedialog.askopenfilename(title="Choose the game's disc image or package",
                                        initialdir=os.path.dirname(self.settings.get("last_game") or "") or None,
-                                       filetypes=[("PS3 disc image", "*.iso *.ISO"), ("All files", "*")])
+                                       filetypes=[("PS3 disc image or package", "*.iso *.ISO *.pkg *.PKG"),
+                                                  ("All files", "*")])
         if f:
             self.load_game(f)
 
@@ -319,7 +320,7 @@ class App:
             self.settings.setdefault("elfs", {})[os.path.abspath(path)] = elf
         self._save_settings()
         self.title_lbl.configure(text=info["title"])
-        kind = "disc image" if info["source_kind"] == "iso" else "folder"
+        kind = {"iso": "disc image", "pkg": "package"}.get(info["source_kind"], "folder")
         self.id_lbl.configure(text=f"{info['title_id']}  ·  version {info['version']}  ·  "
                                    f"{info['data_bytes'] / 1e9:.1f} GB {kind}: {info['source_name']}")
         if info["source_kind"] == "iso":
@@ -328,7 +329,7 @@ class App:
         else:
             self.key_row.grid_remove()
         status = info["elf_status"]
-        mark, color = {"elf": ("✓ ", OK), "encrypted": ("● ", ACCENT), "needs_key": ("● ", WARN)}.get(status, ("✗ ", BAD))
+        mark, color = {"elf": ("✓ ", OK), "encrypted": ("● ", ACCENT), "pkg": ("● ", ACCENT), "needs_key": ("● ", WARN)}.get(status, ("✗ ", BAD))
         msg = info["elf_message"]
         rap = self.settings.get("raps", {}).get(info["source_path"])
         if info["psn"] and status == "encrypted":
